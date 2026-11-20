@@ -1,0 +1,23 @@
+{
+	"mcpServers": {
+		"Geomotion MCP Server": {
+			"type": "stdio",
+			"command": "{",
+			"args": [
+				"mcpServers:",
+				"{",
+				"geomotion:",
+				"{",
+				"command:",
+				"npx,",
+				"args:",
+				"[-y,",
+				"github:hacimertgokhan/geomotion,",
+				"mcp]",
+				"}",
+				"}",
+				"}"
+			]
+		}
+	}
+}

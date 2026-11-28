@@ -46,6 +46,10 @@ Copy `.env.example` only if optional integrations are needed. Missing credential
 
 Never place server-side secrets in `VITE_*` variables.
 
+### Supabase email confirmation
+
+When using Supabase authentication, keep email confirmation enabled in the Supabase Auth email provider settings. The backend associates authenticated Supabase accounts with local restaurant users using the email returned by Supabase, but it does not independently check the email-confirmation status. Therefore, whether an email is verified is controlled by the Supabase project configuration, not enforced by this application.
+
 ## Voice commands
 
 - `Add two chicken biryanis to order 104`

@@ -5,11 +5,12 @@ import re
 import hashlib
 import hmac
 import secrets
+import shutil
 from typing import Optional
 from typing import Generator
 
 os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT_RUNTIME", "1")
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, create_engine, func, select
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, create_engine, func, select, UniqueConstraint, Index, text
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,10 +31,26 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 Base = declarative_base()
 
 
+class Restaurant(Base):
+    __tablename__ = "restaurants"
+    id = Column(Integer, primary_key=True)
+    restaurant_name = Column(String(120), nullable=False)
+    slug = Column(String(120), unique=True, nullable=False)
+    contact_email = Column(String(180), nullable=True)
+    status = Column(String(20), nullable=False, default="ACTIVE")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
 class MenuItem(Base):
     __tablename__ = "menu_items"
+    __table_args__ = (
+        UniqueConstraint("restaurant_id", "name", name="uq_menu_items_restaurant_name"),
+        Index("ix_menu_items_restaurant_id", "restaurant_id"),
+    )
     id = Column(Integer, primary_key=True)
-    name = Column(String(100), unique=True, nullable=False)
+    restaurant_id = Column(Integer, ForeignKey("restaurants.id", ondelete="CASCADE"), nullable=False)
+    name = Column(String(100), nullable=False)
     category = Column(String(40), nullable=False)
     price = Column(Float, nullable=False)
     station = Column(String(40), nullable=False)
@@ -44,7 +61,13 @@ class MenuItem(Base):
 
 class Order(Base):
     __tablename__ = "orders"
+    __table_args__ = (
+        UniqueConstraint("restaurant_id", "order_number", name="uq_orders_restaurant_number"),
+        Index("ix_orders_restaurant_id", "restaurant_id"),
+    )
     id = Column(Integer, primary_key=True)
+    restaurant_id = Column(Integer, ForeignKey("restaurants.id", ondelete="CASCADE"), nullable=False)
+    order_number = Column(Integer, nullable=False)
     customer_ref = Column(String(100), nullable=False)
     priority = Column(String(20), default="NORMAL")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
@@ -53,7 +76,9 @@ class Order(Base):
 
 class OrderItem(Base):
     __tablename__ = "order_items"
+    __table_args__ = (Index("ix_order_items_restaurant_id", "restaurant_id"),)
     id = Column(Integer, primary_key=True)
+    restaurant_id = Column(Integer, ForeignKey("restaurants.id", ondelete="CASCADE"), nullable=False)
     order_id = Column(Integer, ForeignKey("orders.id"))
     menu_item_id = Column(Integer, ForeignKey("menu_items.id"))
     quantity = Column(Integer, nullable=False)
@@ -66,7 +91,12 @@ class OrderItem(Base):
 
 class ActivityLog(Base):
     __tablename__ = "activity_logs"
+    __table_args__ = (
+        UniqueConstraint("restaurant_id", "command_id", name="uq_activity_restaurant_command"),
+        Index("ix_activity_logs_restaurant_id", "restaurant_id"),
+    )
     id = Column(Integer, primary_key=True)
+    restaurant_id = Column(Integer, ForeignKey("restaurants.id", ondelete="CASCADE"), nullable=False)
     command_id = Column(String(80), index=True)
     action = Column(String(80))
     transcript = Column(String(500), default="")
@@ -79,8 +109,13 @@ class ActivityLog(Base):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("restaurant_id", "email", name="uq_users_restaurant_email"),
+        Index("ix_users_restaurant_id", "restaurant_id"),
+    )
     id = Column(Integer, primary_key=True)
-    email = Column(String(180), unique=True, nullable=False)
+    restaurant_id = Column(Integer, ForeignKey("restaurants.id", ondelete="CASCADE"), nullable=False)
+    email = Column(String(180), nullable=False)
     name = Column(String(120), nullable=False)
     role = Column(String(30), nullable=False, default="STATION_COOK")
     password_hash = Column(String(255), nullable=False)
@@ -140,10 +175,60 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db() -> None:
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as connection:
+            table_names = {row[0] for row in connection.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
+            if table_names and "restaurants" not in table_names:
+                database_path = DATABASE_URL.replace("sqlite:///", "", 1)
+                if database_path and database_path != ":memory:":
+                    source = Path(database_path).expanduser().resolve()
+                    backup = source.with_name(source.stem + ".pre-migration.bak")
+                    if source.exists() and not backup.exists():
+                        shutil.copy2(source, backup)
+            if "restaurants" not in table_names:
+                connection.execute(text(
+                    "CREATE TABLE restaurants ("
+                    "id INTEGER PRIMARY KEY, restaurant_name VARCHAR(120) NOT NULL, "
+                    "slug VARCHAR(120) NOT NULL UNIQUE, contact_email VARCHAR(180), "
+                    "status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE', "
+                    "created_at DATETIME, updated_at DATETIME)"
+                ))
+            restaurant_columns = {}
+            for table in ("menu_items", "orders", "order_items", "activity_logs", "users"):
+                if table in table_names:
+                    restaurant_columns[table] = {
+                        row[1] for row in connection.execute(text(f"PRAGMA table_info({table})"))
+                    }
+            for table, columns in restaurant_columns.items():
+                if "restaurant_id" not in columns:
+                    connection.execute(text(
+                        f"ALTER TABLE {table} ADD COLUMN restaurant_id INTEGER NOT NULL DEFAULT 1"
+                    ))
+            if "orders" in table_names:
+                order_columns = {row[1] for row in connection.execute(text("PRAGMA table_info(orders)"))}
+                if "order_number" not in order_columns:
+                    connection.execute(text("ALTER TABLE orders ADD COLUMN order_number INTEGER"))
+                    connection.execute(text("UPDATE orders SET order_number = id WHERE order_number IS NULL"))
+        Base.metadata.create_all(engine)
+    else:
+        Base.metadata.create_all(engine)
+
     Base.metadata.create_all(engine)
     with SessionLocal() as db:
-        if db.scalar(select(func.count(MenuItem.id))) == 0:
-            db.add_all([MenuItem(name=n, category=c, price=p, station=s, prep_minutes=m, aliases=a) for n, c, p, s, m, a in MENU])
+        default = db.scalar(select(Restaurant).where(Restaurant.slug == "default"))
+        if not default:
+            default = Restaurant(restaurant_name="Default Restaurant", slug="default", contact_email="admin@loud-kitchen.local", status="ACTIVE")
+            db.add(default)
+            db.flush()
+        db.execute(text("UPDATE menu_items SET restaurant_id = :restaurant_id WHERE restaurant_id IS NULL OR restaurant_id = 0"), {"restaurant_id": default.id})
+        db.execute(text("UPDATE orders SET restaurant_id = :restaurant_id WHERE restaurant_id IS NULL OR restaurant_id = 0"), {"restaurant_id": default.id})
+        db.execute(text("UPDATE order_items SET restaurant_id = :restaurant_id WHERE restaurant_id IS NULL OR restaurant_id = 0"), {"restaurant_id": default.id})
+        db.execute(text("UPDATE activity_logs SET restaurant_id = :restaurant_id WHERE restaurant_id IS NULL OR restaurant_id = 0"), {"restaurant_id": default.id})
+        db.execute(text("UPDATE users SET restaurant_id = :restaurant_id WHERE restaurant_id IS NULL OR restaurant_id = 0"), {"restaurant_id": default.id})
+        db.commit()
+
+        if db.scalar(select(func.count(MenuItem.id)).where(MenuItem.restaurant_id == default.id)) == 0:
+            db.add_all([MenuItem(restaurant_id=default.id, name=n, category=c, price=p, station=s, prep_minutes=m, aliases=a) for n, c, p, s, m, a in MENU])
             db.commit()
         station_map = {
             "Biryani Station": "Biryani & Rice",
@@ -151,7 +236,7 @@ def init_db() -> None:
             "Curries Station": "Curry & Main Course",
             "Beverages Station": "Beverages & Cold",
         }
-        for item in db.scalars(select(MenuItem)).all():
+        for item in db.scalars(select(MenuItem).where(MenuItem.restaurant_id == default.id)).all():
             if item.station in station_map:
                 item.station = station_map[item.station]
             if item.name in {"Tandoori Roti", "Garlic Naan", "Idli Sambar", "Masala Dosa"}:
@@ -163,8 +248,8 @@ def init_db() -> None:
             elif item.category == "BIRYANI":
                 item.station = "Biryani & Rice"
         db.commit()
-        if db.scalar(select(func.count(Order.id))) == 0:
-            menu = {item.name: item for item in db.scalars(select(MenuItem)).all()}
+        if db.scalar(select(func.count(Order.id)).where(Order.restaurant_id == default.id)) == 0:
+            menu = {item.name: item for item in db.scalars(select(MenuItem).where(MenuItem.restaurant_id == default.id)).all()}
             samples = [
                 (101, "Table 4", [("Chicken Biryani", 2), ("Mango Lassi", 1)], "URGENT"),
                 (102, "Online #A18", [("Masala Dosa", 2), ("Masala Chai", 2)], "NORMAL"),
@@ -178,7 +263,7 @@ def init_db() -> None:
                 (110, "Online #A20", [("Chilli Chicken", 1), ("Gulab Jamun", 2)], "NORMAL"),
             ]
             for oid, customer, items, priority in samples:
-                order = Order(id=oid, customer_ref=customer, priority=priority, created_at=datetime.now(timezone.utc) - timedelta(minutes=(oid % 7) * 9))
-                order.items = [OrderItem(menu_item=menu[name], quantity=qty) for name, qty in items]
+                order = Order(restaurant_id=default.id, order_number=oid, customer_ref=customer, priority=priority, created_at=datetime.now(timezone.utc) - timedelta(minutes=(oid % 7) * 9))
+                order.items = [OrderItem(restaurant_id=default.id, menu_item=menu[name], quantity=qty) for name, qty in items]
                 db.add(order)
             db.commit()

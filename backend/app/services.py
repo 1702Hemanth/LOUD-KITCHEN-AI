@@ -13,8 +13,10 @@ NUMBER_WORDS = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
     "एक": 1, "एक्स": 1, "दो": 2, "तीन": 3, "चार": 4, "पांच": 5,
     "ఒకటి": 1, "రెండు": 2, "మూడు": 3, "నాలుగు": 4, "ఐదు": 5,
+    "rendu": 2, "moodu": 3, "nalugu": 4, "aidu": 5, "okati": 1,
+    "do": 2, "teen": 3, "char": 4, "panch": 5,
 }
-ORDER_ID_PATTERN = re.compile(r"(?:\border(?:\s+(?:number|no))?\s+|ऑर्डर\s*|ఆర్డర్\s*)(\d{1,6})")
+ORDER_ID_PATTERN = re.compile(r"(?:\border(?:\s+(?:number|no\.?|#))?\s*|ऑर्डर\s*(?:नंबर\s*)?|ఆర్డర్\s*(?:నంబర్\s*)?)(\d{1,6})", re.IGNORECASE)
 
 
 def normalize(value: str) -> str:
@@ -55,8 +57,26 @@ def parse_command(transcript: str, language: str = "en-IN", command_id: str | No
     elif "curry" in text or "main course" in text:
         station = "Curry & Main Course"
     priority = "URGENT" if any(word in text for word in ("urgent", "rush", "high priority")) else ("NORMAL" if "normal priority" in text else None)
-    if "cancel" in text or "कैंसल" in text or "క్యాన్సిల్" in text:
-        intent = "CANCEL_ORDER" if ("entire" in tokens or "whole" in tokens or "पूरा" in tokens or "మొత్తం" in tokens) else "CANCEL_ITEM"
+    destination = None
+    navigation_patterns = (
+        ("overview", ("overview", "dashboard", "డాష్బోర్డ్", "home", "ఆవర్‌వ్యూ", "डैशबोर्ड")),
+        ("stations", ("kitchen station", "kitchen stations", "station", "stations", "స్టేషన్లు")),
+        ("settings", ("settings", "setting", "सेटिंग", "సెట్టింగ్స్")),
+        ("analytics", ("analytics", "reports", "एनालिटिक्स", "అనలిటిక్స్")),
+        ("orders", ("orders", "live orders", "ఆర్డర్లు", "ऑर्डर")),
+        ("menu", ("menu", "మెనూ", "मेन्यू")),
+        ("activity", ("activity", "activity history", "activity log")),
+    )
+    nav_trigger = any(word in text for word in ("open", "show", "go to", "go", "కెళ్లు", "తెరువు", "खोल", "दिख"))
+    if nav_trigger:
+        matches = [(page, phrases) for page, phrases in navigation_patterns if any(phrase in text for phrase in phrases)]
+        if len(matches) == 1:
+            destination = matches[0][0]
+    if destination:
+        intent = "NAVIGATE"
+    elif "cancel" in text or "कैंसल" in text or "radd" in text or "ರद्द" in text or "క్యాన్సిల్" in text or "రద్దు" in text or "cancel cheyyi" in text:
+        whole_markers = ("entire", "whole", "all items", "మొత్తం", "पूरा", "सभी", "total")
+        intent = "CANCEL_ORDER" if any(marker in text for marker in whole_markers) else "CANCEL_ITEM"
     elif "collected" in text or "picked up" in text or "ले गया" in text or "తీసుకెళ్ల" in text:
         intent = "MARK_COLLECTED"
     elif "ready" in text or "bump" in text or "रेडी" in text or "रिडी" in text or "రెడీ" in text:
@@ -84,21 +104,28 @@ def parse_command(transcript: str, language: str = "en-IN", command_id: str | No
         station=station,
         language=language,
         confidence=0.88 if intent != "UNKNOWN" else 0.2,
+        destination=destination,
     )
 
 
-def find_item(db: Session, requested: str | None) -> MenuItem | None:
+def find_item(db: Session, requested: str | None, restaurant_id: int | None = None) -> MenuItem | None:
     if not requested:
         return None
     wanted = normalize(requested)
-    items = db.scalars(select(MenuItem)).all()
+    statement = select(MenuItem)
+    if restaurant_id is not None:
+        statement = statement.where(MenuItem.restaurant_id == restaurant_id)
+    items = db.scalars(statement).all()
     return next((item for item in items if wanted == normalize(item.name) or wanted in [normalize(a) for a in item.aliases.split(",")]), None)
 
 
-def find_mentioned_items(db: Session, transcript: str) -> list[MenuItem]:
+def find_mentioned_items(db: Session, transcript: str, restaurant_id: int | None = None) -> list[MenuItem]:
     text = f" {normalize(transcript)} "
     matches = {}
-    for item in db.scalars(select(MenuItem)).all():
+    statement = select(MenuItem)
+    if restaurant_id is not None:
+        statement = statement.where(MenuItem.restaurant_id == restaurant_id)
+    for item in db.scalars(statement).all():
         aliases = [item.name, *item.aliases.split(",")]
         found = False
         for alias in aliases:
@@ -120,10 +147,10 @@ def find_mentioned_items(db: Session, transcript: str) -> list[MenuItem]:
     return list(matches.values())
 
 
-def enrich_item(db: Session, parsed: ParsedCommand, transcript: str) -> ParsedCommand:
+def enrich_item(db: Session, parsed: ParsedCommand, transcript: str, restaurant_id: int | None = None) -> ParsedCommand:
     if parsed.item_name:
         return parsed
-    matches = find_mentioned_items(db, transcript)
+    matches = find_mentioned_items(db, transcript, restaurant_id)
     if len(matches) == 1:
         parsed.item_name = matches[0].name
     return parsed
@@ -145,7 +172,7 @@ def order_status(order: Order) -> str:
 
 def serialize_order(order: Order) -> dict:
     total = sum(item.menu_item.price * item.quantity for item in order.items if item.status != "CANCELLED")
-    return {"id": order.id, "customer_ref": order.customer_ref, "priority": order.priority, "created_at": order.created_at.isoformat(), "status": order_status(order), "total": round(total, 2), "items": [{"id": i.id, "name": i.menu_item.name, "quantity": i.quantity, "status": i.status, "station": i.menu_item.station, "prep_minutes": i.menu_item.prep_minutes} for i in order.items]}
+    return {"id": order.order_number, "customer_ref": order.customer_ref, "priority": order.priority, "created_at": order.created_at.isoformat(), "status": order_status(order), "total": round(total, 2), "items": [{"id": i.id, "name": i.menu_item.name, "quantity": i.quantity, "status": i.status, "station": i.menu_item.station, "prep_minutes": i.menu_item.prep_minutes} for i in order.items]}
 
 
 def is_delayed(item: OrderItem) -> bool:
@@ -155,5 +182,5 @@ def is_delayed(item: OrderItem) -> bool:
     return elapsed > 15
 
 
-def log(db: Session, parsed: ParsedCommand, result: str, transcript: str, item_name: str | None = None, voice_based: bool = False) -> None:
-    db.add(ActivityLog(command_id=parsed.command_id, action=parsed.intent, transcript=transcript, order_id=parsed.order_id, item_name=item_name, result=result, voice_based=voice_based))
+def log(db: Session, parsed: ParsedCommand, result: str, transcript: str, item_name: str | None = None, voice_based: bool = False, restaurant_id: int | None = None) -> None:
+    db.add(ActivityLog(restaurant_id=restaurant_id or 1, command_id=parsed.command_id, action=parsed.intent, transcript=transcript, order_id=parsed.order_id, item_name=item_name, result=result, voice_based=voice_based))

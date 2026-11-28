@@ -1,7 +1,7 @@
 from typing import Literal
 from pydantic import BaseModel, Field
 
-Intent = Literal["ADD_ITEM", "CANCEL_ITEM", "CANCEL_ORDER", "UPDATE_QUANTITY", "MARK_PREPARING", "MARK_READY", "MARK_COLLECTED", "SET_PRIORITY", "SHOW_ORDERS", "SHOW_DELAYED", "SHOW_STATION_ORDERS", "UNKNOWN"]
+Intent = Literal["ADD_ITEM", "CANCEL_ITEM", "CANCEL_ORDER", "UPDATE_QUANTITY", "MARK_PREPARING", "MARK_READY", "MARK_COLLECTED", "SET_PRIORITY", "SHOW_ORDERS", "SHOW_DELAYED", "SHOW_STATION_ORDERS", "NAVIGATE", "UNKNOWN"]
 
 
 class CommandRequest(BaseModel):
@@ -22,6 +22,7 @@ class ParsedCommand(BaseModel):
     station: str | None = None
     language: str = "en-IN"
     confidence: float = 0.0
+    destination: str | None = None
 
 
 class OrderCreate(BaseModel):
@@ -68,12 +69,14 @@ class SignupRequest(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     email: str = Field(min_length=5, max_length=180)
     password: str = Field(min_length=8, max_length=128)
-    role: Literal["HEAD_CHEF", "KITCHEN_MANAGER", "STATION_COOK"] = "STATION_COOK"
+    restaurant_name: str = Field(default="My Restaurant", min_length=2, max_length=120)
+    restaurant_slug: str | None = Field(default=None, max_length=120)
 
 
 class LoginRequest(BaseModel):
     email: str = Field(min_length=5, max_length=180)
     password: str = Field(min_length=1, max_length=128)
+    restaurant_slug: str | None = Field(default=None, max_length=120)
 
 
 class CancellationRequest(BaseModel):

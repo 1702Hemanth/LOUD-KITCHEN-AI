@@ -14,7 +14,13 @@ export function mapSupabaseUser(user) {
     id: user.id,
     name: metadata.name || user.email?.split("@")[0] || "Kitchen staff",
     email: user.email || "",
-    role: appMetadata.role || "STATION_COOK"
+    role: appMetadata.role || "STATION_COOK",
+    restaurant_id: appMetadata.restaurant_id || metadata.restaurant_id || null,
+    restaurant: {
+      id: appMetadata.restaurant_id || metadata.restaurant_id || null,
+      name: appMetadata.restaurant_name || metadata.restaurant_name || "My Restaurant",
+      slug: appMetadata.restaurant_slug || metadata.restaurant_slug || ""
+    }
   };
 }
 

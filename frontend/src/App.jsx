@@ -7,9 +7,10 @@ import {
 } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api, wsUrl } from "./api";
-import { getAccessToken, mapSupabaseUser, supabase, supabaseConfigured } from "./auth";
+import { getAccessToken, supabase, supabaseConfigured } from "./auth";
 import { requestCancellation } from "./cancellation";
 import CancellationModal from "./components/CancellationModal";
+import { getSpeechRecognitionLanguage, getSpeechRecognitionErrorMessage } from "./voice";
 
 const nav = [
   ["overview","Overview",LayoutDashboard], ["orders","Live orders",ListChecks],
@@ -27,7 +28,7 @@ function readSettings() {
 
 export default function App() {
   const [session,setSession] = useState(()=>supabaseConfigured ? null : (()=>{try{return JSON.parse(localStorage.getItem("lk-user"))}catch{return null}})());
-  const [authReady,setAuthReady] = useState(!supabaseConfigured);
+  const [authReady,setAuthReady] = useState(false);
   const [page,setPage] = useState("overview");
   const [orders,setOrders] = useState([]);
   const [analytics,setAnalytics] = useState(null);
@@ -67,11 +68,31 @@ export default function App() {
     let active = true;
     const applySession = authSession => {
       if (!active) return;
-      const user = mapSupabaseUser(authSession?.user);
-      setSession(user);
-      if (user) localStorage.setItem("lk-user", JSON.stringify(user));
-      else localStorage.removeItem("lk-user");
-      setAuthReady(true);
+      if (!authSession?.user) {
+        setSession(null);
+        localStorage.removeItem("lk-user");
+        setAuthReady(true);
+        return;
+      }
+      const restaurantSlug = localStorage.getItem("lk-restaurant-slug");
+      api(restaurantSlug
+        ? `/auth/session?restaurant_slug=${encodeURIComponent(restaurantSlug)}`
+        : "/auth/session")
+        .then(result => {
+          if (!active) return;
+          setSession(result.user);
+          localStorage.setItem("lk-user", JSON.stringify(result.user));
+          if (result.user?.restaurant?.slug) localStorage.setItem("lk-restaurant-slug", result.user.restaurant.slug);
+        })
+        .catch(() => {
+          if (!active) return;
+          setSession(null);
+          localStorage.removeItem("lk-user");
+          localStorage.removeItem("lk-restaurant-slug");
+        })
+        .finally(() => {
+          if (active) setAuthReady(true);
+        });
     };
     supabase.auth.getSession().then(({ data, error }) => {
       if (error) {
@@ -86,6 +107,35 @@ export default function App() {
       subscription.unsubscribe();
     };
   }, []);
+  useEffect(() => {
+    if (supabaseConfigured) return undefined;
+    let active = true;
+    const token = localStorage.getItem("lk-token");
+    if (!token) {
+      setSession(null);
+      setAuthReady(true);
+      return undefined;
+    }
+    api("/auth/session")
+      .then(result => {
+        if (!active) return;
+        setSession(result.user);
+        localStorage.setItem("lk-user", JSON.stringify(result.user));
+      })
+      .catch(() => {
+        if (!active) return;
+        localStorage.removeItem("lk-token");
+        localStorage.removeItem("lk-user");
+        localStorage.removeItem("lk-restaurant-slug");
+        setSession(null);
+      })
+      .finally(() => {
+        if (active) setAuthReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   const refresh = async () => {
     const [o,a,s,m,h] = await Promise.all([api("/orders"),api("/analytics"),api("/stations"),api("/menu"),api("/activity")]);
     setOrders(o); setAnalytics(a); setStations(s); setMenu(m); setActivity(h);
@@ -96,9 +146,10 @@ export default function App() {
     let ws = null;
     let retryTimer = null;
     let stopped = false;
-    const connect = () => {
+    const connect = async () => {
       if (stopped) return;
-      ws = new WebSocket(wsUrl);
+      const token = await getAccessToken();
+      ws = new WebSocket(token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl);
       ws.onmessage = () => refresh();
       ws.onerror = () => ws?.close();
       ws.onclose = () => {
@@ -185,7 +236,7 @@ export default function App() {
       const permissionStream = await navigator.mediaDevices.getUserMedia({audio:true});
       permissionStream.getTracks().forEach(track=>track.stop());
       const recognition = new Recognition();
-      recognition.lang = language;
+      recognition.lang = getSpeechRecognitionLanguage(language);
       recognition.continuous = true;
       recognition.interimResults = true;
       recognition.onstart = () => { setHandsFree(true); setWakeStatus("browser-armed"); };
@@ -248,7 +299,7 @@ export default function App() {
       setVoiceStatus({type:"active",message:"Microphone active. Listening for a command…"});
       const recognition = new Recognition();
       recognitionRef.current = recognition;
-      recognition.lang = language;
+      recognition.lang = getSpeechRecognitionLanguage(language);
       recognition.continuous = false;
       recognition.interimResults = true;
       recognition.onstart = ()=>{
@@ -274,14 +325,7 @@ export default function App() {
       };
       recognition.onerror = event => {
         if (voiceSessionRef.current !== session) return;
-        const messages = {
-          "not-allowed":"Microphone or speech recognition permission was denied. Check browser permissions or type a command.",
-          "service-not-allowed":"Browser speech recognition is unavailable. Try again later or type a command.",
-          "no-speech":"No speech was detected. Try again or type a command.",
-          "audio-capture":"No microphone was available. Check your microphone or type a command.",
-          "network":"The browser speech recognition service is unavailable. Check your connection or type a command."
-        };
-        const message=messages[event.error]||`Speech recognition failed (${event.error}). Try again or type a command.`;
+        const message=getSpeechRecognitionErrorMessage(event.error);
         setVoiceStatus({type:"error",message});
         showToast(message,"error");
         stopVoice();
@@ -329,6 +373,7 @@ export default function App() {
       }
       setCommand(""); setInterim("");
       await refresh();
+      if (result.navigation?.page) setPage(result.navigation.page);
       if (result.data?.stations) setPage("stations");
       setVoiceStatus({type:"success",message:`Command completed: ${result.message}`});
       showToast(result.message);
@@ -429,7 +474,7 @@ export default function App() {
     setSession(null);
   };
   if (!authReady) return <div className="loading-screen"><p>Connecting to staff access…</p></div>;
-  if (!session) return <AuthScreen onAuthenticated={(token,user)=>{if(!supabaseConfigured&&token)localStorage.setItem("lk-token",token);localStorage.setItem("lk-user",JSON.stringify(user));setSession(user)}}/>
+  if (!session) return <AuthScreen onAuthenticated={(token,user)=>{if(!supabaseConfigured&&token)localStorage.setItem("lk-token",token);if(user?.restaurant?.slug)localStorage.setItem("lk-restaurant-slug",user.restaurant.slug);localStorage.setItem("lk-user",JSON.stringify(user));setSession(user)}}/>
   return (
     <div className={`app-shell ${sidebarCollapsed?"sidebar-collapsed":""}`}>
       {navigationOpen&&<button className="navigation-scrim" aria-label="Close navigation" onClick={()=>setNavigationOpen(false)}/>}
@@ -440,7 +485,7 @@ export default function App() {
         </button>
         {settings.demo&&<div className="demo-tools"><button onClick={()=>addDemoOrder("ZOMATO")}><Plus size={14}/> Zomato</button><button onClick={()=>addDemoOrder("SWIGGY")}><Plus size={14}/> Swiggy</button><button onClick={()=>addDemoOrder("DINE-IN")}><Plus size={14}/> Dine-in</button></div>}
         <nav aria-label="Main navigation">{nav.map(([id,label,Icon])=><button key={id} aria-label={label} title={sidebarCollapsed?label:undefined} aria-current={page===id?"page":undefined} className={page===id?"nav-item active":"nav-item"} onClick={()=>navigateTo(id)}><Icon size={18}/><span>{label}</span>{id==="orders"&&<em>{activeCount}</em>}</button>)}</nav>
-        <div className="sidebar-footer"><ShieldCheck size={16}/><span><b>{session.name}</b><small>{session.role.replaceAll("_"," ").toLowerCase()} · 4 stations</small></span><button className="logout" onClick={logout}>Logout</button></div>
+        <div className="sidebar-footer"><ShieldCheck size={16}/><span><b>{session.restaurant?.name || "My Restaurant"}</b><small>{session.name} · {session.role.replaceAll("_"," ").toLowerCase()}</small></span><button className="logout" onClick={logout}>Logout</button></div>
       </aside>
       <main className="main">
         <header className="topbar"><div className="page-heading"><button className="navigation-toggle" aria-label={navigationOpen?"Close navigation":"Open navigation"} aria-controls="primary-navigation" aria-expanded={navigationOpen} onClick={()=>setNavigationOpen(value=>!value)}><MenuIcon size={20}/></button><div><p className="eyebrow">{new Date().toLocaleDateString("en-IN",{weekday:"long",day:"numeric",month:"long",year:"numeric"})}</p><h1>{nav.find(n=>n[0]===page)?.[1]}</h1></div></div><div className="header-actions"><div className="restaurant-status"><span className="live-dot"/> Kitchen live <span className="status-divider">·</span> {stationNames.length} stations</div><button className="icon-btn" onClick={()=>setTheme(theme==="dark"?"light":"dark")} aria-label={`Switch to ${theme==="dark"?"light":"dark"} theme`}><Sparkles size={18}/></button><button className="icon-btn" onClick={()=>navigateTo("activity")} aria-label="View activity"><Bell size={18}/></button><div className="profile-chip"><div className="avatar" aria-hidden="true">{session.name.split(/\s+/).map(v=>v[0]).join("").slice(0,2).toUpperCase()}</div><span>{session.name}</span><button className="profile-logout" onClick={logout}>Log out</button></div></div></header>
@@ -614,30 +659,41 @@ function AuthScreen({onAuthenticated}) {
   const [name,setName]=useState("");
   const [email,setEmail]=useState("");
   const [password,setPassword]=useState("");
-  const [role,setRole]=useState("STATION_COOK");
+  const [restaurantName,setRestaurantName]=useState("");
+  const [restaurantSlug,setRestaurantSlug]=useState("");
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
   const submit=async event=>{
     event.preventDefault(); setBusy(true); setError("");
     try{
+      const slug = restaurantSlug.trim().toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
       if (supabaseConfigured) {
         const result = mode==="login"
           ? await supabase.auth.signInWithPassword({email:email.trim(),password})
-          : await supabase.auth.signUp({email:email.trim(),password,options:{data:{name:name.trim(),role:"STATION_COOK"}}});
+          : await supabase.auth.signUp({email:email.trim(),password,options:{data:{
+              name:name.trim(),
+              restaurant_name:restaurantName.trim(),
+              restaurant_slug:slug
+            }}});
         if (result.error) throw new Error(result.error.message);
         if (!result.data.session) {
           setError("Account created. Check your email to confirm access, then sign in.");
           return;
         }
-        onAuthenticated(result.data.session.access_token,mapSupabaseUser(result.data.user));
+        const session = await api(mode==="login" && slug
+          ? `/auth/session?restaurant_slug=${encodeURIComponent(slug)}`
+          : "/auth/session");
+        onAuthenticated(result.data.session.access_token,session.user);
         return;
       }
       const path=mode==="login"?"/auth/login":"/auth/signup";
-      const body=mode==="login"?{email,password}:{name,email,password,role:"STATION_COOK"};
+      const body=mode==="login"
+        ? {email,password, ...(restaurantSlug ? {restaurant_slug:slug} : {})}
+        : {name,email,password,restaurant_name:restaurantName.trim()||"My Restaurant",restaurant_slug:slug||null};
       const result=await api(path,{method:"POST",body:JSON.stringify(body)});
       onAuthenticated(result.token,result.user);
     }catch(e){setError(e.message)}
     finally{setBusy(false)}
   };
-  return <div className="auth-shell"><aside className="auth-story"><div className="brand auth-brand"><div className="brand-mark"><Radio size={20}/></div><div><strong>LOUD</strong><span>KITCHEN OS</span></div></div><div><p className="auth-kicker">THE KITCHEN OPERATING SYSTEM</p><h1>Every order heard.<br/>Every kitchen <em>connected.</em></h1><div className="auth-proof"><span><b>4</b> kitchen stations</span><span><b>3</b> Indian languages</span><span><b>01</b> real-time queue</span></div></div></aside><main className="auth-card-wrap"><form className="auth-card" onSubmit={submit}><div className="auth-card-head"><p>LOUD / STAFF ACCESS</p><h2>{mode==="login"?"Welcome back":"Create staff account"}</h2></div>{mode==="signup"&&<label>Full name<input value={name} onChange={e=>setName(e.target.value)} required placeholder="Aarav Sharma"/></label>}<label>Email address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required placeholder="chef@loud.kitchen"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required placeholder="Minimum 8 characters"/></label>{mode==="signup"&&<label>Role<select value={role} onChange={e=>setRole(e.target.value)}><option value="STATION_COOK">Station Cook</option><option value="KITCHEN_MANAGER">Kitchen Manager</option><option value="HEAD_CHEF">Head Chef</option></select></label>}{error&&<div className="auth-error" role="alert">{error}</div>}<button className="auth-submit" disabled={busy}>{busy?"Working…":mode==="login"?"Enter the kitchen":"Create account"}<ArrowRight size={16}/></button><button type="button" className="auth-switch" onClick={()=>{setMode(mode==="login"?"signup":"login");setError("")}}>{mode==="login"?"Create a controlled staff account":"Already registered? Sign in"}</button></form></main></div>;
+  return <div className="auth-shell"><aside className="auth-story"><div className="brand auth-brand"><div className="brand-mark"><Radio size={20}/></div><div><strong>LOUD</strong><span>KITCHEN OS</span></div></div><div><p className="auth-kicker">THE KITCHEN OPERATING SYSTEM</p><h1>Every order heard.<br/>Every kitchen <em>connected.</em></h1><div className="auth-proof"><span><b>4</b> kitchen stations</span><span><b>3</b> Indian languages</span><span><b>01</b> real-time queue</span></div></div></aside><main className="auth-card-wrap"><form className="auth-card" onSubmit={submit}><div className="auth-card-head"><p>LOUD / STAFF ACCESS</p><h2>{mode==="login"?"Welcome back":"Create restaurant account"}</h2></div>{mode==="signup"&&<><label>Full name<input value={name} onChange={e=>setName(e.target.value)} required placeholder="Aarav Sharma"/></label><label>Restaurant name<input value={restaurantName} onChange={e=>setRestaurantName(e.target.value)} required placeholder="Spice House"/></label><label>Restaurant slug<input value={restaurantSlug} onChange={e=>setRestaurantSlug(e.target.value)} required pattern="[A-Za-z0-9][A-Za-z0-9-]*" placeholder="spice-house"/></label></>}<label>Email address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required placeholder="chef@loud.kitchen"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required placeholder="Minimum 8 characters"/></label>{mode==="login"&&<label>Restaurant slug <span>(optional)</span><input value={restaurantSlug} onChange={e=>setRestaurantSlug(e.target.value)} pattern="[A-Za-z0-9][A-Za-z0-9-]*" placeholder="spice-house"/></label>}{error&&<div className="auth-error" role="alert">{error}</div>}<button className="auth-submit" disabled={busy}>{busy?"Working…":mode==="login"?"Enter the kitchen":"Create restaurant"}<ArrowRight size={16}/></button><button type="button" className="auth-switch" onClick={()=>{setMode(mode==="login"?"signup":"login");setRestaurantSlug("");setError("")}}>{mode==="login"?"Create a restaurant account":"Already registered? Sign in"}</button></form></main></div>;
 }

@@ -13,8 +13,17 @@ from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, St
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 
 ROOT = Path(__file__).resolve().parents[2]
-DATABASE_URL = "sqlite:///" + str(ROOT / "backend" / "loud_kitchen.db")
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+DEFAULT_DATABASE_URL = "sqlite:///" + str(ROOT / "backend" / "loud_kitchen.db")
+DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL).strip()
+
+if DATABASE_URL.startswith("sqlite"):
+    if DATABASE_URL.startswith("sqlite:///"):
+        database_path = DATABASE_URL.replace("sqlite:///", "", 1)
+        if database_path and database_path != ":memory:":
+            Path(database_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+else:
+    engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 

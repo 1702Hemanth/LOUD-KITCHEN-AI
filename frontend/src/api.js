@@ -1,6 +1,6 @@
 import { getAccessToken } from "./auth";
 
-const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8001/api";
+const API = import.meta.env.VITE_API_URL || "/api";
 export async function api(path, options = {}) {
   const token = await getAccessToken();
   const response = await fetch(`${API}${path}`, { headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) }, ...options });
@@ -8,4 +8,7 @@ export async function api(path, options = {}) {
   if (!response.ok) throw new Error(data.detail || "Request failed");
   return data;
 }
-export const wsUrl = (import.meta.env.VITE_WS_URL || "ws://127.0.0.1:8001") + "/ws";
+const configuredWsUrl = import.meta.env.VITE_WS_URL;
+export const wsUrl = configuredWsUrl
+  ? `${configuredWsUrl.replace(/\/$/, "")}/ws`
+  : `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`;

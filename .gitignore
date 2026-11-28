@@ -1,7 +1,31 @@
+@'
+# Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
-backend/*.db
-frontend/node_modules/
-frontend/dist/
+.venv/
+venv/
+
+# Environment files and secrets
 .env
+.env.*
+!.env.example
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Frontend dependencies and builds
+node_modules/
+dist/
+build/
+
+# Local development configuration
+.vscode/
+.mcp.json
+
+# Operating system files
+.DS_Store
+Thumbs.db
+'@ | Set-Content -Encoding utf8 .gitignore

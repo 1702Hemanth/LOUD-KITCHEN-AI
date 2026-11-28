@@ -1,6 +1,6 @@
 # Testing
 
-Backend tests are in `backend\tests\test_api.py` and cover seeded data, invalid menu items, cancellation confirmation/idempotency, multilingual command parsing, the Ready → Collected lifecycle, and role guards. `frontend\scripts\eval-runner.cjs` runs the same backend evaluation command so `npm run test:evals` remains the single hackathon check.
+Backend tests are in `backend/tests/test_api.py` and use an isolated temporary SQLite database. They cover seeded data, invalid menu items, cancellation confirmation/idempotency, multilingual command parsing, the Ready → Collected lifecycle, and role guards. `frontend/scripts/eval-runner.cjs` runs the backend evaluation command.
 
 Run:
 

@@ -1,0 +1,80 @@
+:root {
+  font-family: Inter, "Segoe UI", Arial, sans-serif;
+  color: #171A21;
+  background: #F7F8FA;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+
+  --bg-main: #F7F8FA;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F1F3F5;
+  --border: #E5E7EB;
+  --text-primary: #171A21;
+  --text-secondary: #667085;
+  --accent-primary: #2563EB;
+  --accent-hover: #1D4ED8;
+  --status-success: #15803D;
+  --status-warning: #D97706;
+  --status-danger: #DC2626;
+  --status-info: #2563EB;
+
+  --surface-disabled: #F1F3F5;
+  --text-on-accent: #FFFFFF;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --sidebar-width: 248px;
+  --sidebar-collapsed-width: 72px;
+  --content-max: 1760px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg-main: #171A21;
+  --bg-surface: #202630;
+  --bg-subtle: #292F3A;
+  --border: #3A4350;
+  --text-primary: #F7F8FA;
+  --text-secondary: #B5BECA;
+  --surface-disabled: #292F3A;
+  --text-on-accent: #FFFFFF;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { width: 100%; min-width: 320px; min-height: 100%; margin: 0; }
+body { overflow-x: clip; background: var(--bg-main); color: var(--text-primary); }
+button, input, select, textarea { font: inherit; }
+button { color: inherit; cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: .62; }
+svg { flex: 0 0 auto; }
+:where(button, input, select, textarea, a):focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}

@@ -4,16 +4,26 @@ import os
 import secrets
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 import httpx
 
-from .database import ActivityLog, MenuItem, Order, OrderItem, User, get_db, init_db, password_hash, verify_password
+from .database import ActivityLog, MenuItem, Order, OrderItem, SessionLocal, User, get_db, init_db, password_hash, verify_password
 from .schemas import CancellationRequest, CommandRequest, DemoOrderRequest, LoginRequest, MenuAvailabilityUpdate, MenuItemCreate, MenuItemUpdate, OrderCreate, ParsedCommand, PriorityUpdate, SignupRequest, StatusUpdate
-from .services import STATIONS, enrich_item, find_item, is_delayed, log, order_status, parse_command, serialize_order
+from .services import STATIONS, enrich_item, extract_order_ids, find_item, find_mentioned_items, is_delayed, log, order_status, parse_command, serialize_order
 
 app = FastAPI(title="Loud-Kitchen API", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 clients: set[WebSocket] = set()
 init_db()
 sessions: dict[str, dict] = {}
@@ -75,7 +85,17 @@ def require_role(user: dict, roles: set[str]) -> None:
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "ok", "mode": "demo", "provider": "rule-based"}
+    try:
+        with SessionLocal() as db:
+            db.scalar(select(func.count(MenuItem.id)))
+        return {"status": "ok", "database": "ok", "mode": "demo", "provider": "rule-based"}
+    except Exception:
+        raise HTTPException(503, "Database unavailable")
+
+
+@app.get("/health")
+def root_health() -> dict:
+    return health()
 
 
 @app.post("/api/auth/signup")
@@ -87,7 +107,7 @@ def signup(payload: SignupRequest, db: Session = Depends(get_db)) -> dict:
         raise HTTPException(422, "Password must contain at least 8 characters and one number")
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(409, "An account already exists for this email")
-    user = User(email=email, name=payload.name.strip(), role=payload.role, password_hash=password_hash(payload.password))
+    user = User(email=email, name=payload.name.strip(), role="STATION_COOK", password_hash=password_hash(payload.password))
     db.add(user)
     db.commit()
     db.refresh(user)
@@ -236,12 +256,13 @@ async def cancel_order(order_id: int, payload: CancellationRequest, db: Session 
     order = db.get(Order, order_id)
     if not order:
         raise HTTPException(404, "Order not found")
-    active = [item for item in order.items if item.status not in {"CANCELLED", "READY"}]
-    if not active:
-        raise HTTPException(409, "Order is already cancelled or completed")
-    for item in active:
+    cancellable = [item for item in order.items if item.status in {"PENDING", "PREPARING", "READY"}]
+    if not cancellable:
+        raise HTTPException(409, "Order has no cancellable items")
+    for item in cancellable:
         item.status = "CANCELLED"
-    db.add(ActivityLog(command_id=f"cancel-order-{order_id}-{secrets.token_hex(4)}", action="CANCEL_ORDER", transcript=payload.reason, order_id=order_id, item_name=None, result=f"Cancelled entire order: {payload.reason}", voice_based=False))
+    reason = payload.reason.strip() or "Staff cancellation"
+    db.add(ActivityLog(command_id=f"cancel-order-{order_id}-{secrets.token_hex(4)}", action="CANCEL_ORDER", transcript=reason, order_id=order_id, item_name=None, result=f"Cancelled order: {reason}", voice_based=False))
     db.commit()
     await broadcast({"event": "ORDER_CANCELLED", "order_id": order_id, "timestamp": datetime.now(timezone.utc).isoformat()})
     return serialize_order(order)
@@ -259,7 +280,8 @@ async def cancel_item(order_id: int, item_id: int, payload: CancellationRequest,
     if item.status == "CANCELLED":
         raise HTTPException(409, "Item is already cancelled")
     item.status = "CANCELLED"
-    db.add(ActivityLog(command_id=f"cancel-item-{item.id}-{secrets.token_hex(4)}", action="CANCEL_ITEM", transcript=payload.reason, order_id=order_id, item_name=item.menu_item.name, result=f"Cancelled {item.menu_item.name}: {payload.reason}", voice_based=False))
+    reason = payload.reason.strip() or "Staff cancellation"
+    db.add(ActivityLog(command_id=f"cancel-item-{item.id}-{secrets.token_hex(4)}", action="CANCEL_ITEM", transcript=reason, order_id=order_id, item_name=item.menu_item.name, result=f"Cancelled {item.menu_item.name}: {reason}", voice_based=False))
     db.commit()
     await broadcast({"event": "ORDER_ITEM_CANCELLED", "order_id": order_id, "item_id": item_id, "timestamp": datetime.now(timezone.utc).isoformat()})
     return serialize_order(item.order)
@@ -377,38 +399,95 @@ async def voice_command(payload: CommandRequest, db: Session = Depends(get_db)) 
         log(db, parsed, "Query completed.", payload.transcript, parsed.item_name, payload.voice_based)
         db.commit()
         return {"ok": True, "message": "Query completed.", "data": result, "command": parsed.model_dump()}
+    order_ids = extract_order_ids(payload.transcript)
+    if len(order_ids) > 1:
+        raise HTTPException(422, "Please specify exactly one order number.")
     if parsed.order_id is None:
         raise HTTPException(422, "Please specify an order number.")
+    if parsed.order_id < 100 or parsed.order_id > 99999:
+        raise HTTPException(422, "Order numbers must be between 100 and 99999.")
+
     order = db.get(Order, parsed.order_id)
-    if not order and parsed.intent == "ADD_ITEM":
-        order = Order(id=parsed.order_id, customer_ref="Voice · New ticket", priority="NORMAL")
-        db.add(order)
-    if not order:
-        raise HTTPException(404, f"Order {parsed.order_id} was not found.")
-    if parsed.intent in {"CANCEL_ITEM", "CANCEL_ORDER"} and not payload.confirmed:
-        return {"ok": False, "requires_confirmation": True, "message": f"Are you sure you want to cancel {parsed.item_name or 'that item'} from order {parsed.order_id}?", "command": parsed.model_dump()}
+    created = False
+    requested_item = None
+    cancel_targets: list[OrderItem] = []
+    cancel_quantity = 0
+
     if parsed.intent == "ADD_ITEM":
-        item = find_item(db, parsed.item_name)
-        if not item or not item.available:
-            raise HTTPException(404, "That menu item is unavailable or could not be found.")
-        if not parsed.quantity or parsed.quantity < 1 or parsed.quantity > 50:
+        mentioned = find_mentioned_items(db, payload.transcript)
+        if not mentioned:
+            raise HTTPException(422, "Please name one menu item to add.")
+        if len(mentioned) > 1:
+            raise HTTPException(422, "Please name only one menu item at a time.")
+        requested_item = mentioned[0]
+        parsed.item_name = requested_item.name
+        if parsed.quantity is None:
+            raise HTTPException(422, "Please specify how many items to add.")
+        if parsed.quantity < 1 or parsed.quantity > 50:
             raise HTTPException(422, "Quantity must be between 1 and 50.")
-        order.items.append(OrderItem(menu_item=item, quantity=parsed.quantity))
-        message = f"Added {parsed.quantity} {item.name} to order {order.id}."
+        if not requested_item.available:
+            raise HTTPException(404, "That menu item is unavailable.")
+        if order is None:
+            order = Order(id=parsed.order_id, customer_ref="Voice · New ticket", priority="NORMAL")
+            db.add(order)
+            created = True
+    elif parsed.intent == "CANCEL_ITEM":
+        if order is None:
+            raise HTTPException(404, f"Order {parsed.order_id} was not found.")
+        mentioned = find_mentioned_items(db, payload.transcript)
+        if not mentioned:
+            raise HTTPException(422, "Please name the item to cancel. To cancel the whole order, say 'cancel the entire order'.")
+        if len(mentioned) > 1:
+            raise HTTPException(422, "Please name only one item to cancel at a time.")
+        parsed.item_name = mentioned[0].name
+        cancel_targets = [
+            item for item in order.items
+            if item.menu_item_id == mentioned[0].id and item.status in {"PENDING", "PREPARING"}
+        ]
+        available_quantity = sum(item.quantity for item in cancel_targets)
+        if not available_quantity:
+            raise HTTPException(404, "No cancellable matching item was found on that order.")
+        cancel_quantity = parsed.quantity or available_quantity
+        if cancel_quantity > available_quantity:
+            raise HTTPException(409, f"Only {available_quantity} {parsed.item_name} can be cancelled from order {order.id}.")
+    elif parsed.intent == "CANCEL_ORDER":
+        if order is None:
+            raise HTTPException(404, f"Order {parsed.order_id} was not found.")
+        cancel_targets = [item for item in order.items if item.status in {"PENDING", "PREPARING", "READY"}]
+        if not cancel_targets:
+            raise HTTPException(404, "No cancellable items were found on that order.")
+    elif order is None:
+        raise HTTPException(404, f"Order {parsed.order_id} was not found.")
+
+    if parsed.intent in {"CANCEL_ITEM", "CANCEL_ORDER"} and not payload.confirmed:
+        description = f"{cancel_quantity} {parsed.item_name}" if parsed.intent == "CANCEL_ITEM" else f"the active items in order {parsed.order_id}"
+        return {"ok": False, "requires_confirmation": True, "message": f"Are you sure you want to cancel {description}?", "command": parsed.model_dump()}
+
+    if parsed.intent == "ADD_ITEM":
+        order.items.append(OrderItem(menu_item=requested_item, quantity=parsed.quantity))
+        message = f"Added {parsed.quantity} {requested_item.name} to order {order.id}."
+    elif parsed.intent == "CANCEL_ITEM":
+        remaining_to_cancel = cancel_quantity
+        for target in cancel_targets:
+            amount = min(target.quantity, remaining_to_cancel)
+            if amount == target.quantity:
+                target.status = "CANCELLED"
+            else:
+                target.quantity -= amount
+            remaining_to_cancel -= amount
+            if remaining_to_cancel == 0:
+                break
+        message = f"Cancelled {cancel_quantity} {parsed.item_name} from order {order.id}."
+    elif parsed.intent == "CANCEL_ORDER":
+        for target in cancel_targets:
+            target.status = "CANCELLED"
+        message = f"Cancelled the active items in order {order.id}."
     else:
-        eligible = {"MARK_COLLECTED": {"READY"}, "MARK_READY": {"PENDING", "PREPARING"}, "MARK_PREPARING": {"PENDING"}, "CANCEL_ITEM": {"PENDING", "PREPARING"}, "CANCEL_ORDER": {"PENDING", "PREPARING"}}
+        eligible = {"MARK_COLLECTED": {"READY"}, "MARK_READY": {"PENDING", "PREPARING"}, "MARK_PREPARING": {"PENDING"}}
         targets = [i for i in order.items if (parsed.item_name is None or i.menu_item.name == parsed.item_name) and i.status in eligible.get(parsed.intent, {"PENDING", "PREPARING"})]
         if not targets:
             raise HTTPException(404, "No editable matching item was found on that order.")
-        if parsed.intent == "CANCEL_ITEM":
-            for target in targets:
-                target.status = "CANCELLED"
-            message = f"Cancelled {targets[0].menu_item.name} from order {order.id}." if len(targets) == 1 else f"Cancelled {len(targets)} items from order {order.id}."
-        elif parsed.intent == "CANCEL_ORDER":
-            for target in targets:
-                target.status = "CANCELLED"
-            message = f"Cancelled entire order {order.id}."
-        elif parsed.intent in {"MARK_READY", "MARK_PREPARING", "MARK_COLLECTED"}:
+        if parsed.intent in {"MARK_READY", "MARK_PREPARING", "MARK_COLLECTED"}:
             desired = {"MARK_READY": "READY", "MARK_PREPARING": "PREPARING", "MARK_COLLECTED": "COMPLETED"}[parsed.intent]
             for target in targets:
                 if desired == "COMPLETED" and target.status != "READY":
@@ -416,13 +495,13 @@ async def voice_command(payload: CommandRequest, db: Session = Depends(get_db)) 
                 target.status = desired
             message = f"Marked order {order.id} ready." if parsed.intent == "MARK_READY" else f"Marked order {order.id} collected." if parsed.intent == "MARK_COLLECTED" else f"Marked order {order.id} preparing."
         elif parsed.intent == "SET_PRIORITY":
-            order.priority = "URGENT" if any(word in payload.transcript.lower() for word in ("urgent", "rush")) else "NORMAL"
+            order.priority = parsed.priority or ("URGENT" if any(word in payload.transcript.lower() for word in ("urgent", "rush")) else "NORMAL")
             message = f"Order {order.id} priority set to {order.priority.lower()}."
         else:
             raise HTTPException(422, "That command is not supported for an order.")
     log(db, parsed, message, payload.transcript, parsed.item_name, payload.voice_based)
     db.commit()
-    await broadcast({"event": "ORDER_UPDATED", "order_id": order.id, "timestamp": datetime.now(timezone.utc).isoformat()})
+    await broadcast({"event": "ORDER_CREATED" if created else "ORDER_UPDATED", "order_id": order.id, "timestamp": datetime.now(timezone.utc).isoformat()})
     return {"ok": True, "message": message, "order": serialize_order(order), "command": parsed.model_dump()}
 
 

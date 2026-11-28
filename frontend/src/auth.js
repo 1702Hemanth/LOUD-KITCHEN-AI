@@ -14,7 +14,7 @@ export function mapSupabaseUser(user) {
     id: user.id,
     name: metadata.name || user.email?.split("@")[0] || "Kitchen staff",
     email: user.email || "",
-    role: appMetadata.role || metadata.role || "STATION_COOK"
+    role: appMetadata.role || "STATION_COOK"
   };
 }
 

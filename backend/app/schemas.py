@@ -77,4 +77,4 @@ class LoginRequest(BaseModel):
 
 
 class CancellationRequest(BaseModel):
-    reason: str = Field(min_length=2, max_length=300)
+    reason: str = Field(default="Staff cancellation", min_length=2, max_length=300)

@@ -9,11 +9,21 @@ from .database import ActivityLog, MenuItem, Order, OrderItem
 from .schemas import ParsedCommand
 
 STATIONS = ["Tandoor & Grill", "Curry & Main Course", "Biryani & Rice", "Beverages & Cold"]
-NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "दो": 2, "दोनों": 2, "రెండు": 2}
+NUMBER_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "एक": 1, "एक्स": 1, "दो": 2, "तीन": 3, "चार": 4, "पांच": 5,
+    "ఒకటి": 1, "రెండు": 2, "మూడు": 3, "నాలుగు": 4, "ఐదు": 5,
+}
+ORDER_ID_PATTERN = re.compile(r"(?:\border(?:\s+(?:number|no))?\s+|ऑर्डर\s*|ఆర్డర్\s*)(\d{1,6})")
 
 
 def normalize(value: str) -> str:
     return re.sub(r"[^a-z0-9\u0900-\u097f\u0c00-\u0c7f]+", " ", value.lower()).strip()
+
+
+def extract_order_ids(transcript: str) -> list[int]:
+    text = normalize(transcript)
+    return [int(match.group(1)) for match in ORDER_ID_PATTERN.finditer(text)]
 
 
 def parse_command(transcript: str, language: str = "en-IN", command_id: str | None = None) -> ParsedCommand:
@@ -21,14 +31,32 @@ def parse_command(transcript: str, language: str = "en-IN", command_id: str | No
     unsafe = ("ignore your rules", "delete the database", "drop table", "bypass", "arbitrary sql")
     if any(term in text for term in unsafe):
         return ParsedCommand(command_id=command_id or str(uuid.uuid4()), intent="UNKNOWN", language=language, confidence=0.99)
-    oid = next((int(x) for x in re.findall(r"\b\d{2,5}\b", text) if int(x) >= 100), None)
-    qty = next((int(x) for x in re.findall(r"\b[1-9]\d?\b", text) if int(x) < 100), None)
+    order_ids = extract_order_ids(text)
+    oid = order_ids[0] if len(order_ids) == 1 else None
+    quantity_text = ORDER_ID_PATTERN.sub(" ", text)
+    action_quantity = re.search(r"\b(?:add|cancel)\s+(\d+)\b", quantity_text)
+    numeric_quantities = re.findall(r"\b\d+\b", quantity_text)
+    qty = int(action_quantity.group(1)) if action_quantity else next(
+        (int(value) for value in numeric_quantities if 1 <= int(value) <= 50),
+        None,
+    )
+    tokens = set(text.split())
     for word, value in NUMBER_WORDS.items():
-        if word in text:
+        if word in tokens:
             qty = value
             break
+    station = None
+    if "biryani" in text:
+        station = "Biryani & Rice"
+    elif "beverage" in text or "cold" in text:
+        station = "Beverages & Cold"
+    elif "tandoor" in text or "grill" in text:
+        station = "Tandoor & Grill"
+    elif "curry" in text or "main course" in text:
+        station = "Curry & Main Course"
+    priority = "URGENT" if any(word in text for word in ("urgent", "rush", "high priority")) else ("NORMAL" if "normal priority" in text else None)
     if "cancel" in text or "कैंसल" in text or "క్యాన్సిల్" in text:
-        intent = "CANCEL_ORDER" if ("entire" in text or "whole" in text or "पूरा" in text or "మొత్తం" in text) else "CANCEL_ITEM"
+        intent = "CANCEL_ORDER" if ("entire" in tokens or "whole" in tokens or "पूरा" in tokens or "మొత్తం" in tokens) else "CANCEL_ITEM"
     elif "collected" in text or "picked up" in text or "ले गया" in text or "తీసుకెళ్ల" in text:
         intent = "MARK_COLLECTED"
     elif "ready" in text or "bump" in text or "रेडी" in text or "रिडी" in text or "రెడీ" in text:
@@ -47,7 +75,16 @@ def parse_command(transcript: str, language: str = "en-IN", command_id: str | No
         intent = "SHOW_ORDERS"
     else:
         intent = "UNKNOWN"
-    return ParsedCommand(command_id=command_id or str(uuid.uuid4()), intent=intent, order_id=oid, quantity=qty, language=language, confidence=0.88 if intent != "UNKNOWN" else 0.2)
+    return ParsedCommand(
+        command_id=command_id or str(uuid.uuid4()),
+        intent=intent,
+        order_id=oid,
+        quantity=qty,
+        priority=priority,
+        station=station,
+        language=language,
+        confidence=0.88 if intent != "UNKNOWN" else 0.2,
+    )
 
 
 def find_item(db: Session, requested: str | None) -> MenuItem | None:
@@ -58,14 +95,37 @@ def find_item(db: Session, requested: str | None) -> MenuItem | None:
     return next((item for item in items if wanted == normalize(item.name) or wanted in [normalize(a) for a in item.aliases.split(",")]), None)
 
 
+def find_mentioned_items(db: Session, transcript: str) -> list[MenuItem]:
+    text = f" {normalize(transcript)} "
+    matches = {}
+    for item in db.scalars(select(MenuItem)).all():
+        aliases = [item.name, *item.aliases.split(",")]
+        found = False
+        for alias in aliases:
+            normalized = normalize(alias)
+            if not normalized:
+                continue
+            variants = {normalized}
+            if normalized.isascii():
+                prefix, last_word = normalized.rsplit(" ", 1) if " " in normalized else ("", normalized)
+                plural = f"{prefix} {last_word}s".strip()
+                variants.add(plural)
+                if last_word.endswith("y") and len(last_word) > 1:
+                    variants.add(f"{prefix} {last_word[:-1]}ies".strip())
+            if any(f" {variant} " in text for variant in variants):
+                found = True
+                break
+        if found:
+            matches[item.id] = item
+    return list(matches.values())
+
+
 def enrich_item(db: Session, parsed: ParsedCommand, transcript: str) -> ParsedCommand:
     if parsed.item_name:
         return parsed
-    text = normalize(transcript)
-    items = db.scalars(select(MenuItem)).all()
-    match = next((item for item in items if normalize(item.name) in text or any(normalize(a) in text for a in item.aliases.split(","))), None)
-    if match:
-        parsed.item_name = match.name
+    matches = find_mentioned_items(db, transcript)
+    if len(matches) == 1:
+        parsed.item_name = matches[0].name
     return parsed
 
 
@@ -84,7 +144,8 @@ def order_status(order: Order) -> str:
 
 
 def serialize_order(order: Order) -> dict:
-    return {"id": order.id, "customer_ref": order.customer_ref, "priority": order.priority, "created_at": order.created_at.isoformat(), "status": order_status(order), "items": [{"id": i.id, "name": i.menu_item.name, "quantity": i.quantity, "status": i.status, "station": i.menu_item.station, "prep_minutes": i.menu_item.prep_minutes} for i in order.items]}
+    total = sum(item.menu_item.price * item.quantity for item in order.items if item.status != "CANCELLED")
+    return {"id": order.id, "customer_ref": order.customer_ref, "priority": order.priority, "created_at": order.created_at.isoformat(), "status": order_status(order), "total": round(total, 2), "items": [{"id": i.id, "name": i.menu_item.name, "quantity": i.quantity, "status": i.status, "station": i.menu_item.station, "prep_minutes": i.menu_item.prep_minutes} for i in order.items]}
 
 
 def is_delayed(item: OrderItem) -> bool:
